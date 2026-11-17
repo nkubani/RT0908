@@ -1,0 +1,5 @@
+user zigbee_admin
+topic readwrite #
+
+user zigbee_user
+topic readwrite zigbee/#

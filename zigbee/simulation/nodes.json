@@ -1,0 +1,7 @@
+[
+  {"name": "capteur-salon",   "ieee": "00:12:4b:00:01:a2:b3:c4", "role": "router"},
+  {"name": "capteur-cuisine", "ieee": "00:12:4b:00:01:a2:b3:c5", "role": "end_device",
+   "sleepy": true, "sleep_s": 20, "awake_s": 3},
+  {"name": "capteur-garage",  "ieee": "00:12:4b:00:01:a2:b3:c6", "role": "end_device",
+   "sleepy": true, "sleep_s": 60, "awake_s": 3}
+]
