@@ -1,0 +1,3 @@
+aiocoap>=0.4.7
+aiohttp
+aiomqtt

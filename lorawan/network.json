@@ -1,0 +1,13 @@
+{
+  "join_eui": "0000000000000000",
+  "gateways": [
+    {"name": "gw-nord", "id": "0016c001ff100001"},
+    {"name": "gw-sud",  "id": "0016c001ff100002"}
+  ],
+  "devices": [
+    {"name": "lora-champ",   "dev_eui": "70b3d57ed0000001", "gateways": ["gw-nord", "gw-sud"], "rssi": -82,  "sf": 7},
+    {"name": "lora-serre",   "dev_eui": "70b3d57ed0000002", "gateways": ["gw-nord"],           "rssi": -96,  "sf": 7},
+    {"name": "lora-silo",    "dev_eui": "70b3d57ed0000003", "gateways": ["gw-sud"],            "rssi": -112, "sf": 10},
+    {"name": "lora-station", "dev_eui": "70b3d57ed0000004", "gateways": ["gw-nord", "gw-sud"], "rssi": -90,  "sf": 9}
+  ]
+}

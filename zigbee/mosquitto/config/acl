@@ -1,5 +1,30 @@
 user zigbee_admin
 topic readwrite #
 
+# pont Zigbee
 user zigbee_user
 topic readwrite zigbee/#
+
+# pont Thread
+user thread
+topic readwrite thread/#
+
+# dashboard : lit les 3 reseaux, envoie les demandes de lecture
+user dashboard
+topic read zigbee/#
+topic read thread/#
+topic read lorawan/#
+topic write zigbee/+/get
+topic write thread/+/get
+topic write lorawan/+/get
+
+# ChirpStack et Gateway Bridge : trafic des passerelles et evenements applicatifs
+user chirpstack
+topic readwrite eu868/#
+topic readwrite application/#
+
+# pont LoRaWAN : lit les evenements ChirpStack, envoie les downlinks, publie lorawan/#
+user lorawan
+topic readwrite lorawan/#
+topic read application/#
+topic write application/+/device/+/command/down

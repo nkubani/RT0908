@@ -1,0 +1,17 @@
+// Augmentation de la taille du buffer pour les messages CoAP
+// Passage de 16 bytes à 128 bytes pour permettre l'envoi de payloads JSON plus importants (capteurs, etc.)
+// Utilisation unique car c'est de la simulation
+
+diff --git a/src/cli/cli_coap.hpp b/src/cli/cli_coap.hpp
+index 3df362c9f..70b1bb76c 100644
+--- a/src/cli/cli_coap.hpp
++++ b/src/cli/cli_coap.hpp
+@@ -74,7 +74,7 @@ public:
+ 
+ private:
+     static constexpr uint16_t kMaxUriLength  = 32;
+-    static constexpr uint16_t kMaxBufferSize = 16;
++    static constexpr uint16_t kMaxBufferSize = 128; // RT0908 : 16 -> 128 (payload JSON des capteurs)
+ 
+     using Command = CommandEntry<Coap>;
+ 

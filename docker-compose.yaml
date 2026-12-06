@@ -1,0 +1,205 @@
+services:
+  mqtt:
+    image: eclipse-mosquitto:2
+    entrypoint: ["/bin/sh", "/mosquitto/config/entrypoint.sh"]
+    env_file: .env
+    volumes:
+      - ./zigbee/mosquitto/config:/mosquitto/config:ro
+      - mqtt-data:/mosquitto/data
+    ports:
+      - "1883:1883"
+    restart: unless-stopped
+
+  zigbee:
+    build: ./zigbee/simulation
+    environment:
+      MQTT_HOST: mqtt
+      MQTT_BASE_TOPIC: zigbee
+      MQTT_ZIGBEE_USER: ${MQTT_ZIGBEE_USER}
+      MQTT_ZIGBEE_PASS: ${MQTT_ZIGBEE_PASS}
+      REPORT_INTERVAL: "10"
+      GET_TIMEOUT: "30"
+    depends_on:
+      - mqtt
+    restart: unless-stopped
+
+  dashboard:
+    build: ./zigbee/dashboard
+    environment:
+      MQTT_HOST: mqtt
+      MQTT_BASE_TOPIC: zigbee
+      THREAD_BASE_TOPIC: thread
+      LORAWAN_BASE_TOPIC: lorawan
+      MQTT_USER: ${MQTT_DASHBOARD_USER}
+      MQTT_PASS: ${MQTT_DASHBOARD_PASS}
+      DB_PATH: /data/measures.db
+    volumes:
+      - dashboard-data:/data
+    ports:
+      - "8090:8090"
+    depends_on:
+      - mqtt
+    restart: unless-stopped
+
+
+  # ---------------------------------------------------------------- Thread
+  # modules iptables du noyau hote (pare-feu + NAT64 de l'OTBR), puis reste actif
+  otbr-modules:
+    build: ./openthread/modules
+    privileged: true
+    volumes:
+      - /lib/modules:/lib/modules:ro
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 2s
+      start_period: 5s
+    restart: unless-stopped
+
+  # Border Router OpenThread, radio = RCP simule ; au demarrage, setup.sh cree le
+  # reseau Thread "IoTProjet" et lance les noeuds simules (1 routeur + 2 enfants).
+  # Interface web : http://<hote>:8080, API REST : http://<hote>:8081
+  otbr:
+    image: openthread/otbr:latest
+    container_name: otbr          # nom fixe : utilise par ./openthread/cli.sh
+    privileged: true
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv4.conf.all.forwarding: "1"
+      net.ipv6.conf.all.forwarding: "1"
+    environment:
+      HTTP_HOST: 0.0.0.0
+    entrypoint: ["/bin/bash", "/ot-sim/entrypoint.sh"]
+    command: ["--radio-url", "spinel+hdlc+forkpty:///ot-sim/bin/ot-rcp?forkpty-arg=1"]
+    volumes:
+      - ./openthread/otbr:/ot-sim:ro
+      - otbr-data:/var/lib/thread
+    ports:
+      - "8080:80"
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/thread-ready && ot-ctl state | grep -qE 'leader|router'"]
+      interval: 10s
+      start_period: 300s
+    stop_grace_period: 20s
+    depends_on:
+      otbr-modules:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # pont Thread -> MQTT ; partage le reseau de otbr (API REST en localhost, CoAP via wpan0)
+  thread:
+    build: ./openthread/bridge
+    network_mode: "service:otbr"
+    environment:
+      MQTT_HOST: mqtt
+      MQTT_BASE_TOPIC: thread
+      MQTT_USER: ${MQTT_THREAD_USER}
+      MQTT_PASS: ${MQTT_THREAD_PASS}
+      OTBR_REST: http://localhost:8081
+      COAP_RESOURCES: sensors
+      POLL_INTERVAL: "15"
+      TOPO_INTERVAL: "30"
+    depends_on:
+      - mqtt
+      - otbr
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- LoRaWAN
+  # ChirpStack v4 : serveur reseau + interface web (http://<hote>:8082)
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: chirpstack
+      POSTGRES_DB: chirpstack
+      POSTGRES_PASSWORD: ${CHIRPSTACK_DB_PASS}
+    volumes:
+      - ./lorawan/postgres:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chirpstack"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save 300 1 --loglevel warning
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  chirpstack:
+    image: chirpstack/chirpstack:4
+    command: -c /etc/chirpstack
+    environment:
+      POSTGRES_PASSWORD: ${CHIRPSTACK_DB_PASS}
+      API_SECRET: ${CHIRPSTACK_API_SECRET}
+      MQTT_USER: ${MQTT_CHIRPSTACK_USER}
+      MQTT_PASS: ${MQTT_CHIRPSTACK_PASS}
+    volumes:
+      - ./lorawan/chirpstack:/etc/chirpstack:ro
+    ports:
+      - "8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      mqtt:
+        condition: service_started
+    restart: unless-stopped
+
+  # recoit le protocole UDP Semtech des passerelles (port 1700) et le passe sur MQTT
+  gateway-bridge:
+    image: chirpstack/chirpstack-gateway-bridge:4
+    environment:
+      INTEGRATION__MQTT__EVENT_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/event/{{ .EventType }}"
+      INTEGRATION__MQTT__STATE_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/state/{{ .StateType }}"
+      INTEGRATION__MQTT__COMMAND_TOPIC_TEMPLATE: "eu868/gateway/{{ .GatewayID }}/command/#"
+      INTEGRATION__MQTT__AUTH__GENERIC__SERVERS: tcp://mqtt:1883
+      INTEGRATION__MQTT__AUTH__GENERIC__USERNAME: ${MQTT_CHIRPSTACK_USER}
+      INTEGRATION__MQTT__AUTH__GENERIC__PASSWORD: ${MQTT_CHIRPSTACK_PASS}
+    depends_on:
+      - mqtt
+    restart: unless-stopped
+
+  # provisionnement de ChirpStack par son API + pont vers le dashboard (lorawan/#)
+  lorawan:
+    build: ./lorawan/app
+    environment:
+      CHIRPSTACK_API: chirpstack:8080
+      CHIRPSTACK_ADMIN_PASS: ${CHIRPSTACK_ADMIN_PASS}
+      MQTT_HOST: mqtt
+      MQTT_USER: ${MQTT_LORAWAN_USER}
+      MQTT_PASS: ${MQTT_LORAWAN_PASS}
+      UPLINK_INTERVAL: "60"
+    volumes:
+      - ./lorawan/network.json:/config/network.json:ro
+      - lorawan-keys:/data
+    depends_on:
+      - chirpstack
+      - mqtt
+    restart: unless-stopped
+
+  # objets de classe A et passerelles simules (vraies trames LoRaWAN)
+  lorawan-sim:
+    build: ./lorawan/simulation
+    environment:
+      GATEWAY_BRIDGE: gateway-bridge:1700
+      UPLINK_INTERVAL: "60"
+    volumes:
+      - ./lorawan/network.json:/config/network.json:ro
+      - lorawan-keys:/data:ro
+    depends_on:
+      - gateway-bridge
+      - lorawan
+    restart: unless-stopped
+
+volumes:
+  mqtt-data:
+  dashboard-data:
+  postgres-data:
+  redis-data:
+  lorawan-keys:
+  otbr-data:
+    name: otbr-data               # reseau Thread enregistre

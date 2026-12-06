@@ -75,6 +75,10 @@ async def main():
         # republie l'etat du pont a chaque (re)connexion
         await client.publish(f"{BASE}/bridge/state", json.dumps({"state": "online"}),
                              qos=1, retain=True)
+        await client.publish(f"{BASE}/bridge/info", json.dumps({
+            "coordinator": {"ieee_address": str(coord.ieee), "network_address": coord.nwk},
+            "network": {"pan_id": coord.pan_id, "channel": coord.channel},
+        }), qos=1, retain=True)
         await client.publish(f"{BASE}/bridge/devices",
                              json.dumps([device_info(e) for e in coord.devices.values()]),
                              qos=1, retain=True)

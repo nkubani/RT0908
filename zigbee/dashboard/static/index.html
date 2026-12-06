@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="fr" data-bs-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Supervision Zigbee / Thread / LoRaWAN</title>
+<link href="static/bootstrap.min.css" rel="stylesheet">
+<style>
+  /* Topologie : les couleurs viennent des variables Bootstrap */
+  .topo { width: 100%; background: var(--bs-tertiary-bg); border-radius: var(--bs-border-radius); }
+  .topo line { stroke: var(--bs-secondary-color); stroke-width: 1.5; opacity: .7; }
+  .topo line.child { stroke-dasharray: 4 4; opacity: .5; }
+  .topo circle { stroke: var(--bs-body-bg); stroke-width: 3; }
+  .topo .leader circle { fill: var(--bs-primary); }
+  .topo .router circle { fill: var(--bs-success); }
+  .topo .child circle { fill: var(--bs-secondary); }
+  .topo .off { opacity: .35; }
+  .topo text { font-size: 12px; fill: var(--bs-body-color); }
+  .topo text.val { font-weight: 600; fill: #fff; }
+  .dot { display: inline-block; width: .75rem; height: .75rem; border-radius: 50%; vertical-align: middle; }
+  .scroll-y { max-height: 70vh; overflow: auto; }
+
+  /* Mise en page : menu fixe à gauche, contenu à droite */
+  .layout { display: flex; min-height: 100vh; }
+  .content { flex: 1; min-width: 0; }
+  .sidebar { width: 220px; flex: none; position: sticky; top: 0; height: 100vh; }
+  /* Sur mobile, le menu passe en haut, en ligne */
+  @media (max-width: 767.98px) {
+    .layout { flex-direction: column; }
+    .sidebar { width: 100%; height: auto; position: static; flex-direction: row !important;
+               align-items: center; flex-wrap: wrap; gap: .75rem; border-right: 0 !important; border-bottom: 1px solid var(--bs-border-color); }
+    .sidebar .fs-5 { margin: 0 !important; }
+    .sidebar .nav { flex-direction: row !important; }
+    .sidebar .mt-auto { margin: 0 0 0 auto !important; padding: 0 !important; }
+  }
+  td.payload { word-break: break-all; }
+  .mono { font-family: var(--bs-font-monospace); font-size: .85em; }
+</style>
+</head>
+<body class="bg-body-tertiary">
+
+<div class="layout">
+  <aside class="sidebar bg-body border-end p-3 d-flex flex-column">
+    <div class="fs-5 fw-semibold mb-3">Supervision IoT</div>
+    <ul class="nav nav-pills flex-column gap-1" id="tabs">
+      <li class="nav-item"><a class="nav-link" href="#zigbee">Zigbee</a></li>
+      <li class="nav-item"><a class="nav-link" href="#thread">Thread</a></li>
+      <li class="nav-item"><a class="nav-link" href="#lorawan">LoRaWAN</a></li>
+      <li class="nav-item"><a class="nav-link" href="#traffic">Trafic</a></li>
+    </ul>
+    <div id="stats" class="mt-3 small text-body-secondary"></div>
+    <div class="mt-auto pt-3"><span id="conn" class="badge"></span></div>
+  </aside>
+
+  <main class="content p-3 p-md-4" id="main"></main>
+</div>
+
+<script>
+const ROLE_BADGE = { leader: "text-bg-primary", router: "text-bg-success", child: "text-bg-secondary" };
+const ROLE_LABEL = { leader: "Leader", router: "Routeur", child: "Terminal" };
+const LORA_LABEL = { leader: "Serveur réseau", router: "Passerelle", child: "Objet classe A" };
+const THRESHOLDS = { zigbee: [75, 160], thread: [35, 75], lorawan: [90, 180] };
+let data = null;
+let hist = null;
+
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const hex4 = n => n == null ? "-" : "0x" + n.toString(16).toUpperCase().padStart(4, "0");
+const time = ts => new Date(ts * 1000).toLocaleTimeString("fr-FR");
+function ago(iso) {
+  if (!iso) return "-";
+  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  return s < 60 ? s + " s" : Math.round(s / 60) + " min";
+}
+
+function statusOf(net, n) {
+  if (n.id === "coordinator" || n.node.readonly) return ["en ligne", "text-bg-success"];
+  if (n.node.online === false) return ["perdu", "text-bg-danger"];
+  const iso = n.node.values?.last_seen;
+  if (!iso) return ["en attente", "text-bg-secondary"];
+  const age = (Date.now() - Date.parse(iso)) / 1000;
+  const [late, lost] = THRESHOLDS[net] || [60, 150];
+  if (age > lost) return ["perdu", "text-bg-danger"];
+  if (age > late) return ["en retard", "text-bg-warning"];
+  return ["en ligne", "text-bg-success"];
+}
+
+// Ramène les réseaux au même format :
+// { id, label, addr, role: leader|router|child, parent, neighbors, link, node }
+function nodesOf(net) {
+  const s = data.networks[net];
+  const devices = Object.entries(s.devices);
+  const node = id => s.nodes[id] || { values: {} };
+  if (net === "zigbee") {
+    const co = s.bridge.info?.coordinator || {};
+    return [
+      { id: "coordinator", label: "Coordinator", addr: hex4(co.network_address ?? 0), role: "leader", node: { values: {}, online: true } },
+      ...devices.map(([id, d]) => ({
+        id, label: id, addr: hex4(d.network_address), parent: "coordinator",
+        role: d.type === "Router" ? "router" : "child", node: node(id),
+        link: node(id).values.linkquality != null ? "LQI " + node(id).values.linkquality : (node(id).values.link || ""),
+      })),
+    ];
+  }
+  if (net === "lorawan") {
+    return devices.map(([id, d]) => {
+      const n = node(id), v = n.values || {};
+      return {
+        id, label: id, role: d.role, parent: d.parent,
+        addr: d.kind === "device" ? (d.dev_addr || d.dev_eui) : d.kind === "gateway" ? d.gateway_id.slice(-4) : "LNS",
+        neighbors: (d.gateways || []).filter(g => g !== d.parent),
+        node: d.kind === "device" ? n : { values: {}, online: true, readonly: true },
+        link: v.rssi != null ? `${v.rssi} dBm · SNR ${v.snr} dB · SF${v.sf}` : (v.link || ""),
+      };
+    });
+  }
+  return devices.map(([id, d]) => ({
+    id, label: id.slice(-4) + (d.border_router ? " (BR)" : ""), addr: d.rloc16, role: d.role,
+    parent: d.parent, neighbors: (d.neighbors || []).map(n => n.ext_address),
+    node: d.border_router ? { values: {}, online: true, readonly: true } : node(id),
+    link: d.link ? d.link.rssi + " dBm" : (node(id).values.link || ""),
+  }));
+}
+
+// Première mesure numérique du nœud, affichée dans le cercle
+function mainValue(values) {
+  const v = values || {};
+  const k = ["temperature", ...Object.keys(v)].find(k => typeof v[k] === "number" && k !== "linkquality");
+  return k ? (Math.round(v[k] * 10) / 10).toString() : "";
+}
+
+// Mesures lisibles : on enlève les champs techniques
+function measures(values) {
+  return Object.entries(values || {})
+    .filter(([k]) => !["last_seen", "coap", "linkquality", "rssi", "snr", "sf", "f_cnt", "gateways", "link"].includes(k))
+    .map(([k, v]) => `${k} ${v}`).join(", ");
+}
+
+const line = (a, b, cls) => `<line class="${cls}" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"/>`;
+
+function drawTopology(net, nodes) {
+  const pos = {}, R = { leader: 22, router: 20, child: 18 };
+  const hubs = new Set(nodes.filter(n => n.role !== "child" && n.parent).map(n => n.parent));
+  const ring = nodes.filter(n => !hubs.has(n.id) && (n.role !== "child" || hubs.has(n.parent)));
+  for (const id of hubs) pos[id] = { x: 0, y: 0 };
+  const rx = ring.length > 1 ? Math.max(130, ring.length * 38) : 0, ry = rx * 0.55;
+  ring.forEach((n, i) => {
+    const a = 2 * Math.PI * i / ring.length + (ring.length === 2 ? Math.PI : -Math.PI / 2);
+    pos[n.id] = { x: Math.round(rx * Math.cos(a)), y: Math.round(ry * Math.sin(a)) };
+  });
+  for (const p of nodes.filter(n => n.role !== "child" && pos[n.id] && !hubs.has(n.id))) {
+    const kids = nodes.filter(n => n.role === "child" && n.parent === p.id), c = pos[p.id];
+    const out = !c.x && !c.y ? Math.PI / 2 : c.y < 0 ? Math.atan2(c.y, c.x) : Math.atan2(c.y + 0.8 * rx, c.x);
+    const spread = Math.min(Math.PI * 0.8, 0.75 * (kids.length - 1));
+    kids.forEach((n, i) => {
+      const a = out + (kids.length > 1 ? -spread / 2 + spread * i / (kids.length - 1) : 0);
+      pos[n.id] = { x: c.x + 100 * Math.cos(a), y: c.y + 100 * Math.sin(a) };
+    });
+  }
+
+  let links = "";
+  const drawn = new Set();
+  for (const n of nodes) {
+    if (n.parent && pos[n.parent] && pos[n.id])
+      links += line(pos[n.parent], pos[n.id], n.role === "child" ? "child" : "");
+    for (const m of n.neighbors || []) {
+      const key = [n.id, m].sort().join();
+      if (pos[m] && pos[n.id] && !drawn.has(key)) { drawn.add(key); links += line(pos[n.id], pos[m], ""); }
+    }
+  }
+  let circles = "";
+  for (const n of nodes) {
+    const p = pos[n.id];
+    if (!p) continue;
+    const r = R[n.role] || 18, val = mainValue(n.node.values);
+    const [st] = statusOf(net, n);
+    const linked = nodes.filter(k => k.parent === n.id || n.parent === k.id || (n.neighbors || []).includes(k.id))
+      .map(k => pos[k.id]).filter(Boolean);
+    const above = linked.some(q => q.y < p.y - 1), below = linked.some(q => q.y > p.y + 1);
+    const side = above && below;
+    const tx = side ? r + 8 : 0, ty = side ? 4 : below ? -r - 8 : r + 15;
+    circles += `<g class="${n.role} ${st === "perdu" ? "off" : ""}" transform="translate(${p.x},${p.y})">
+      <title>${esc(n.id)}\n${esc(n.role)} ${esc(n.addr)}\n${esc(measures(n.node.values))}</title>
+      <circle r="${r}"/>
+      <text class="val" y="4" text-anchor="middle">${esc(val)}</text>
+      <text x="${tx}" y="${ty}" text-anchor="${side ? "start" : "middle"}">${esc(n.label)} · ${esc(n.addr)}</text></g>`;
+  }
+  const xs = Object.values(pos).map(p => p.x), ys = Object.values(pos).map(p => p.y);
+  const x0 = Math.min(0, ...xs) - 90, x1 = Math.max(0, ...xs) + 90;
+  const y0 = Math.min(0, ...ys) - 55, y1 = Math.max(0, ...ys) + 50;
+  const h = Math.min(480, Math.max(260, y1 - y0));
+  return `<svg class="topo" viewBox="${x0} ${y0} ${x1 - x0} ${y1 - y0}" style="height:${h}px">${links}${circles}</svg>
+    <div class="small text-body-secondary mt-2 d-flex flex-wrap gap-3">
+      <span><i class="dot bg-primary"></i> Coordinator / Leader / Serveur réseau</span>
+      <span><i class="dot bg-success"></i> Routeur / Passerelle</span>
+      <span><i class="dot bg-secondary"></i> Terminal / Objet</span>
+      <span>Trait pointillé : lien parent-enfant</span>
+    </div>`;
+}
+
+function historyCard(net) {
+  if (!hist || hist.net !== net) return "";
+  const rows = hist.rows.map(r => `<tr>
+    <td class="mono">${time(r.ts)}</td><td>${r.temperature ?? "-"} °C</td><td>${r.humidity ?? "-"} %</td>
+    <td>${r.pressure ?? "-"} hPa</td><td>${r.battery ?? "-"} %</td><td class="mono">${esc(r.link)}</td></tr>`).join("");
+  return `<div class="card mt-3">
+    <div class="card-header d-flex align-items-center">
+      <span class="me-auto">Historique : <span class="mono">${esc(hist.name)}</span> (${hist.rows.length})</span>
+      <button class="btn btn-sm btn-outline-secondary" onclick="hist = null; render()">Fermer</button>
+    </div>
+    <div class="scroll-y"><table class="table table-sm table-striped mb-0">
+      <thead><tr><th>Heure</th><th>Temp.</th><th>Humidité</th><th>Pression</th><th>Batterie</th><th>Lien</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="6" class="text-center text-body-secondary py-3">Aucune mesure enregistrée</td></tr>`}</tbody>
+    </table></div></div>`;
+}
+
+function networkPage(net) {
+  const s = data.networks[net], nodes = nodesOf(net);
+  const bridgeState = s.bridge.state?.state || "absent";
+  const online = nodes.filter(n => statusOf(net, n)[0] !== "perdu").length;
+  const info = Object.entries(s.bridge.info?.network || {})
+    .map(([k, v]) => `<div class="col-6 col-md-auto"><div class="text-body-secondary small">${esc(k)}</div>
+      <div class="mono">${esc(k === "pan_id" ? hex4(v) : v)}</div></div>`).join("");
+  const rows = nodes.map(n => {
+    const v = n.node.values || {}, g = n.node.last_get, [st, cls] = statusOf(net, n);
+    return `<tr class="${st === "perdu" ? "text-body-secondary" : ""}">
+      <td class="mono">${esc(n.id)}</td>
+      <td class="mono">${esc(n.addr)}</td>
+      <td><span class="badge ${ROLE_BADGE[n.role] || "text-bg-light"}">${esc((net === "lorawan" ? LORA_LABEL : ROLE_LABEL)[n.role] || n.role)}</span></td>
+      <td>${esc(measures(v))}</td>
+      <td>${esc(n.link ?? "")}</td>
+      <td><span class="badge ${cls}">${st}</span></td>
+      <td>${ago(v.last_seen)}</td>
+      <td class="text-nowrap">${n.id === "coordinator" || n.node.readonly ? "" :
+        `<button class="btn btn-sm btn-outline-primary me-1" onclick="readNode('${net}', '${esc(n.id)}')">Lire</button>`
+        + `<button class="btn btn-sm btn-outline-secondary me-1" onclick="openHistory('${net}', '${esc(n.id)}')">Historique</button>`}
+        <span class="small text-body-secondary">${g ? esc(g.status) + (g.values ? " " + esc(Object.values(g.values).join(", ")) : "") : ""}</span></td></tr>`;
+  }).join("");
+  return `
+    <div class="card mb-3"><div class="card-body">
+      <div class="row g-3 align-items-center">
+        <div class="col-6 col-md-auto"><div class="text-body-secondary small">Passerelle</div>
+          <span class="badge ${bridgeState === "online" ? "text-bg-success" : "text-bg-warning"}">${esc(bridgeState)}</span></div>
+        <div class="col-6 col-md-auto"><div class="text-body-secondary small">Nœuds actifs</div>
+          <div>${online} / ${nodes.length}</div></div>
+        ${info}
+      </div></div></div>
+    <div class="card mb-3"><div class="card-header">Topologie</div><div class="card-body">${drawTopology(net, nodes)}</div></div>
+    <div class="card"><div class="card-header">Nœuds</div>
+      <div class="table-responsive"><table class="table table-hover table-sm align-middle mb-0">
+        <thead><tr><th>Nœud</th><th>Adresse</th><th>Rôle</th><th>Mesures</th><th>Lien</th><th>État</th><th>Vu il y a</th><th></th></tr></thead>
+        <tbody>${rows || `<tr><td colspan="8" class="text-center text-body-secondary py-4">En attente de ${net}/bridge/devices</td></tr>`}</tbody>
+      </table></div></div>
+    ${historyCard(net)}`;
+}
+
+let filter = "";
+function trafficPage() {
+  const rows = data.log.filter(m => !filter || m.net === filter).reverse().map(m => `
+    <tr><td class="mono text-nowrap">${time(m.ts)}</td><td class="mono">${esc(m.topic)}</td>
+    <td class="mono payload">${esc(typeof m.payload === "string" ? m.payload : JSON.stringify(m.payload))}</td></tr>`).join("");
+  return `<div class="card">
+    <div class="card-header d-flex align-items-center gap-2">
+      <span class="me-auto">Messages MQTT</span>
+      <select class="form-select form-select-sm w-auto" onchange="filter = this.value; render()">
+        <option value="">Tous les réseaux</option>
+        <option value="zigbee" ${filter === "zigbee" ? "selected" : ""}>Zigbee</option>
+        <option value="thread" ${filter === "thread" ? "selected" : ""}>Thread</option>
+        <option value="lorawan" ${filter === "lorawan" ? "selected" : ""}>LoRaWAN</option>
+      </select>
+    </div>
+    <div class="scroll-y"><table class="table table-sm table-striped mb-0">
+      <thead class="sticky-top"><tr><th>Heure</th><th>Topic</th><th>Contenu</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="3" class="text-center text-body-secondary py-4">Aucun message pour le moment</td></tr>`}</tbody>
+    </table></div></div>`;
+}
+
+async function readNode(net, name) {
+  const node = (data.networks[net].nodes[name] ||= { values: {}, online: null, last_get: null });
+  node.last_get = { status: "sent" };
+  render();
+  await fetch(`api/${net}/${encodeURIComponent(name)}/get`, { method: "POST" });
+  refresh();
+}
+
+async function openHistory(net, name) {
+  const rows = await (await fetch(`api/${net}/${encodeURIComponent(name)}/history`)).json();
+  hist = { net, name, rows };
+  render();
+}
+
+function render() {
+  const page = location.hash.slice(1) || "zigbee";
+  document.querySelectorAll("#tabs .nav-link").forEach(a => a.classList.toggle("active", a.hash === "#" + page));
+  const c = data.counters || { received: 0, rejected: 0, duplicates: 0 };
+  document.getElementById("stats").innerHTML =
+    `<div>Reçus : <b>${c.received}</b></div><div>Rejetés : <b>${c.rejected}</b></div><div>Dédoublonnés : <b>${c.duplicates}</b></div>`;
+  const conn = document.getElementById("conn");
+  conn.className = "badge " + (data.connected ? "text-bg-success" : "text-bg-danger");
+  conn.textContent = data.connected ? "MQTT connecté" : "MQTT déconnecté";
+  document.getElementById("main").innerHTML = page === "traffic" ? trafficPage() : networkPage(page);
+}
+
+async function refresh() {
+  data = await (await fetch("api/state")).json();
+  if (hist) hist.rows = await (await fetch(`api/${hist.net}/${encodeURIComponent(hist.name)}/history`)).json();
+  if (document.activeElement?.tagName !== "SELECT") render();
+}
+
+window.onhashchange = render;
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

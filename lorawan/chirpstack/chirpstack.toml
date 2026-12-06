@@ -1,0 +1,30 @@
+# Configuration ChirpStack v4. Les $VARIABLES viennent de l'environnement
+# (docker-compose + .env) : aucun secret dans ce fichier.
+[logging]
+  level="info"
+
+[postgresql]
+  dsn="postgres://chirpstack:$POSTGRES_PASSWORD@postgres/chirpstack?sslmode=disable"
+  max_open_connections=10
+
+[redis]
+  servers=["redis://redis/"]
+
+[network]
+  net_id="000000"
+  enabled_regions=["eu868"]
+
+[api]
+  bind="0.0.0.0:8080"
+  secret="$API_SECRET"
+
+# evenements applicatifs (uplink, join, txack...) publies sur le broker commun
+[integration]
+  enabled=["mqtt"]
+
+  [integration.mqtt]
+    server="tcp://mqtt:1883/"
+    json=true
+    username="$MQTT_USER"
+    password="$MQTT_PASS"
+    client_id="chirpstack-integration"
