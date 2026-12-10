@@ -1,5 +1,5 @@
 #!/bin/sh
-# Permet de lancer des commandes sur les noeuds. Ex : ./cli.sh 2 "status" ou ./cli.sh 1 "router table"
+# Permet de lancer des commandes sur les noeuds. Ex : ./cli.sh 2 "state" ou ./cli.sh 1 "router table"
 # id 1 = border router (ot-ctl)
 # id 2 = routeur (ot-ftd)
 # id 3 = end device 1 (ot-mtd)
